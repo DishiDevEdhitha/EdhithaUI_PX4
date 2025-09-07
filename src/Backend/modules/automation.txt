@@ -1,0 +1,202 @@
+import time
+from pymavlink import mavutil
+import math
+from modules.mavlink_commands import *
+from modules.distcalc import *
+import subprocess
+
+alti = 30
+drop_time = 15
+
+def distance_lat_lon(lat1, lon1, lat2, lon2):
+    '''distance between two points'''
+    dLat = math.radians(lat2) - math.radians(lat1)
+    dLon = math.radians(lon2) - math.radians(lon1)
+    a = math.sin(0.5*dLat)**2 + math.sin(0.5*dLon)**2 * \
+        math.cos(lat1) * math.cos(lat2)
+    c = 2.0 * math.atan2(math.sqrt(abs(a)), math.sqrt(abs(1.0-a)))
+    ground_dist = 6371 * 1000 * c
+    return ground_dist
+
+
+# def auto(the_connection):
+#     the_connection.mav.command_long_send(
+#         the_connection.target_system, the_connection.target_component, 176, 0, 1, 3, 0, 0, 0, 0, 0)
+#     msg = the_connection.recv_match(type='COMMAND_ACK', blocking=True)
+#     global msgs
+#     msgs = "In auto: "+str(msg)
+#     # logging.getLogger().status("In auto: %s", msg)``
+
+
+# def loiter(the_connection):
+#     the_connection.mav.command_long_send(
+#         the_connection.target_system, the_connection.target_component, 176, 0, 1, 5, 0, 0, 0, 0, 0)
+#     msg = the_connection.recv_match(type='COMMAND_ACK', blocking=True)
+#     global msgs
+#     msgs = "In loiter: "+str(msg)
+#     logging.getLogger().status("In loiter: %s", msg, flush=True)
+
+
+# def guided(the_connection):
+#     the_connection.mav.command_long_send(
+#         the_connection.target_system, the_connection.target_component, 176, 0, 1, 4, 0, 0, 0, 0, 0)
+#     msg = the_connection.recv_match(type='COMMAND_ACK', blocking=True)
+#     global msgs
+#     msgs = "In guided: "+str(msg)
+#     # logging.getLogger().status("In guided: %s", msg)
+
+
+
+def automation(lati, longi, target_no, the_connection):
+
+    logging.getLogger().status("Repositioning to target: %s", target_no)
+    gps = the_connection.recv_match(type='GLOBAL_POSITION_INT', blocking=True)
+    logging.getLogger().status("GPS during calculation: %s", gps)
+
+
+    calculated_distance = distance_lat_lon(lati/1e7, longi/1e7, gps.lat/1e7, gps.lon/1e7)
+    gps = the_connection.recv_match(type='GLOBAL_POSITION_INT', blocking=True)
+    logging.getLogger().status("GPS before shifting to guided: %s", gps)
+    kurrentalti = gps.relative_alt/1000
+    accuracy = 0.1
+
+    logging.getLogger().status("alti: %s", kurrentalti)
+    logging.getLogger().status(' Shifting to Guided')
+    guided()
+    # drop(target_no)
+    time.sleep(1.5)
+    the_connection.mav.send(mavutil.mavlink.MAVLink_set_position_target_global_int_message(
+        10, the_connection.target_system, the_connection.target_component, 6, 1024, int(lati), int(longi), alti, 0, 0, 0, 0, 0, 0, 0, 0))
+    """ msg = the_connection.recv_match(type='COMMAND_ACK', blocking=True)
+    logging.getLogger().status('Repositioning: ',msg ) """
+    global msgs
+    msgs = "Repositioning for target: "+str(target_no)
+
+    logging.getLogger().status("Real_distance between lats and lons: %s",calculated_distance)
+
+    logging.getLogger().status("DESIRED LAT = %s", lati / 1e7)
+    logging.getLogger().status("DESIRED LONG = %s", longi / 1e7)
+
+# Wait until the the_connection reaches the target location
+    try:
+        while True:
+            msg = the_connection.recv_match(type=['GLOBAL_POSITION_INT'], blocking=True)
+            current_lat = msg.lat / 1e7
+            current_lon = msg.lon / 1e7
+            distance = distance_lat_lon(current_lat, current_lon, lati/1e7, longi/1e7)
+            # logging.getLogger().status('distance between the_connection and target: %s', distance)
+            global target_dist
+            target_dist = "distance = "+str(distance)
+            if distance <= accuracy:
+                logging.getLogger().status('Started Dropping ...')
+                msgs = "starting drop"
+                time.sleep(1)
+                drop(target_no)
+
+                # the_connection.mav.command_long_send(the_connection.target_system, the_connection.target_component,181, 0, 0, 1, 0, 0, 0, 0, 0)
+                time.sleep(drop_time)
+                logging.getLogger().status('Dropped')
+                logging.getLogger().status(
+                    'Current drop loc latitude: %s', msg.lat / 1e7)
+                logging.getLogger().status(
+                    'Current drop loc longtitude: %s', msg.lon / 1e7)
+
+                # distance = distance_lat_lon(lati, longi, msg.lat / 1e7, msg.lon / 1e7)
+                # logging.getLogger().status('Accuracy: %s', distance)
+                #loiter()
+                # the_connection.mav.set_mode_send(the_connection.target_system,mavutil.mavlink.MAV_MODE_FLAG_CUSTOM_MODE_ENABLED,17)
+                auto()  # Replace with your desired action
+                break
+    except Exception as e:
+        pass
+
+
+def automation_descend_drop_ascend(lati, longi, target_no, the_connection, drop_time=15, precision_drop=False):
+    """
+    Commands the drone to a target lat/lon, descends for a drop, then ascends to a loiter altitude.
+    The drone remains in GUIDED mode throughout the process.
+
+    Args:
+        lati (float): Target latitude (in degrees * 1e7).
+        longi (float): Target longitude (in degrees * 1e7).
+        target_no (int): Identifier for the target.
+        the_connection: The active pymavlink connection object.
+        drop_time (int): Seconds to wait after initiating the drop.
+    """
+    
+    # --- Constants and Configuration ---
+    DESCENT_ALT_METERS = 6.096  # 20 feet
+    LOITER_ALT_METERS = 15.24   # 50 feet
+    HORIZONTAL_ACCURACY = 0.1   # meters
+    ALTITUDE_ACCURACY = 0.3     # meters
+
+    logging.getLogger().status("--- Starting Descend-Drop-Ascend Sequence ---")
+    guided()
+    time.sleep(1)
+
+    # --- 1. Go to target Lat/Lon at current altitude ---
+    logging.getLogger().status(f"Moving to target {target_no} coordinates...")
+    
+    # Get current altitude to maintain it during horizontal travel
+    msg = the_connection.recv_match(type='GLOBAL_POSITION_INT', blocking=True)
+    current_alt_meters = msg.relative_alt / 1000.0
+
+    the_connection.mav.send(mavutil.mavlink.MAVLink_set_position_target_global_int_message(
+        10, the_connection.target_system, the_connection.target_component, 
+        6,1024, 
+        int(lati), int(longi), current_alt_meters, 
+        0, 0, 0, 0, 0, 0, 0, 0))
+
+    # Wait until horizontal position is reached
+    while True:
+        msg = the_connection.recv_match(type='GLOBAL_POSITION_INT', blocking=True)
+        distance = distance_lat_lon(msg.lat / 1e7, msg.lon / 1e7, lati / 1e7, longi / 1e7)
+        if distance <= HORIZONTAL_ACCURACY:
+            logging.getLogger().status(f"Reached target coordinates (Distance: {distance:.2f}m).")
+            break
+
+    # --- 2. Descend to drop altitude ---
+    logging.getLogger().status(f"Descending to {DESCENT_ALT_METERS:.1f}m (20ft)...")
+    
+    the_connection.mav.send(mavutil.mavlink.MAVLink_set_position_target_global_int_message(
+        10, the_connection.target_system, the_connection.target_component,
+        6,1024,
+        int(lati), int(longi), DESCENT_ALT_METERS,
+        0, 0, 0, 0, 0, 0, 0, 0))
+
+    # Wait until descent is complete
+    while True:
+        msg = the_connection.recv_match(type='GLOBAL_POSITION_INT', blocking=True)
+        current_alt = msg.relative_alt / 1000.0
+        if abs(current_alt - DESCENT_ALT_METERS) <= ALTITUDE_ACCURACY:
+            logging.getLogger().status(f"Reached drop altitude ({current_alt:.2f}m).")
+            break
+
+    # --- 3. Perform the drop ---
+    if precision_drop:
+        logging.getLogger().status("Precision drop requested. Calling service via command line...")
+        return
+        
+    else:
+        logging.getLogger().status("Standard drop requested.")
+        drop_immediately(target_no)
+    time.sleep(drop_time)
+
+    # --- 4. Ascend to loiter altitude ---
+    logging.getLogger().status(f"Drop complete. Ascending to {LOITER_ALT_METERS:.1f}m (50ft)...")
+    the_connection.mav.send(mavutil.mavlink.MAVLink_set_position_target_global_int_message(
+        10, the_connection.target_system, the_connection.target_component,
+        mavutil.mavlink.MAV_FRAME_GLOBAL_RELATIVE_ALT_INT,
+        0b0000111111111000,
+        int(lati), int(longi), LOITER_ALT_METERS,
+        0, 0, 0, 0, 0, 0, 0, 0))
+
+    # Wait until ascent is complete
+    while True:
+        msg = the_connection.recv_match(type='GLOBAL_POSITION_INT', blocking=True)
+        current_alt = msg.relative_alt / 1000.0
+        if abs(current_alt - LOITER_ALT_METERS) <= ALTITUDE_ACCURACY:
+            logging.getLogger().status(f"Reached holding altitude ({current_alt:.2f}m).")
+            break
+            
+    logging.getLogger().status("--- Sequence complete. Awaiting next command in GUIDED mode. ---")
